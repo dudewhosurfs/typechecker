@@ -4,12 +4,14 @@ mod hooks;
 mod node;
 mod output;
 mod runner;
+mod secrets;
 
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -83,9 +85,9 @@ fn run(cli: Cli) -> Result<i32> {
     if target.join("package.json").exists() {
         run_node_checks(&target, &cli, &git)
     } else if target.join("Cargo.toml").exists() {
-        run_cargo_check(&target, &cli)
+        run_cargo_check(&target, &cli, &git)
     } else if target.join("pyproject.toml").exists() || target.join("setup.py").exists() {
-        run_python_checks(&target, &cli)
+        run_python_checks(&target, &cli, &git)
     } else {
         eprintln!("error: no recognizable project at {}", target.display());
         Ok(2)
@@ -150,6 +152,16 @@ fn run_node_checks(target: &std::path::Path, cli: &Cli, git: &git::GitContext) -
         disk_cache.as_ref().and_then(|c| c.get("typecheck", k))
     });
 
+    let secrets_root = git.worktree_root.clone();
+    let secrets_scope: Option<Vec<PathBuf>> = if scope_files.is_empty() {
+        None
+    } else {
+        Some(scope_files.clone())
+    };
+    let secrets_handle = std::thread::spawn(move || {
+        secrets::scan(&secrets_root, secrets_scope.as_deref())
+    });
+
     let run_config = Arc::new(runner::RunConfig {
         target: target.to_path_buf(),
         path_env,
@@ -160,6 +172,12 @@ fn run_node_checks(target: &std::path::Path, cli: &Cli, git: &git::GitContext) -
 
     let (lint_result, typecheck_result) =
         runner::run_checks(run_config, &env, &scripts, cached_lint, cached_typecheck);
+
+    let secrets_result = secrets_handle.join().unwrap_or_else(|_| secrets::ScanResult {
+        findings: vec![],
+        files_scanned: 0,
+        elapsed: Duration::ZERO,
+    });
 
     if let (Some(lr), Some(k)) = (&lint_result, &lint_key) {
         if !lr.cached {
@@ -176,27 +194,37 @@ fn run_node_checks(target: &std::path::Path, cli: &Cli, git: &git::GitContext) -
         }
     }
 
-    let results = vec![lint_result, typecheck_result];
+    let check_results = vec![lint_result, typecheck_result];
 
-    let (errors, warnings) = if cli.json {
-        output::print_ndjson(&results)
+    let secret_errors = if cli.json {
+        output::print_secrets_ndjson(&secrets_result);
+        secrets_result.findings.len() as u32
     } else {
-        output::print_human(&results, cli.verbose)
+        output::print_secrets_human(&secrets_result)
     };
 
-    if cli.json {
-        let exit_code = if errors > 0 { 1 } else { 0 };
-        output::print_summary_ndjson(errors, warnings, exit_code);
+    let (lint_errors, warnings) = if cli.json {
+        output::print_ndjson(&check_results)
     } else {
-        output::print_summary_human(errors, warnings);
+        output::print_human(&check_results, cli.verbose)
+    };
+
+    let total_errors = secret_errors + lint_errors;
+    if cli.json {
+        output::print_summary_ndjson(total_errors, warnings, if total_errors > 0 { 1 } else { 0 });
+    } else {
+        output::print_summary_human(total_errors, warnings);
     }
 
-    if errors > 0 { Ok(1) } else { Ok(0) }
+    if total_errors > 0 { Ok(1) } else { Ok(0) }
 }
 
-fn run_cargo_check(target: &std::path::Path, cli: &Cli) -> Result<i32> {
+fn run_cargo_check(target: &std::path::Path, cli: &Cli, git: &git::GitContext) -> Result<i32> {
     use std::process::Command;
     use std::time::Instant;
+
+    let secrets_root = git.worktree_root.clone();
+    let secrets_handle = std::thread::spawn(move || secrets::scan(&secrets_root, None));
 
     let start = Instant::now();
     let output = Command::new("cargo")
@@ -205,6 +233,12 @@ fn run_cargo_check(target: &std::path::Path, cli: &Cli) -> Result<i32> {
         .output()?;
     let elapsed = start.elapsed();
     let exit_code = output.status.code().unwrap_or(1);
+
+    let secrets_result = secrets_handle.join().unwrap_or_else(|_| secrets::ScanResult {
+        findings: vec![],
+        files_scanned: 0,
+        elapsed: Duration::ZERO,
+    });
 
     let result = runner::CheckResult {
         tool: "cargo".to_string(),
@@ -216,6 +250,13 @@ fn run_cargo_check(target: &std::path::Path, cli: &Cli) -> Result<i32> {
         cached: false,
     };
 
+    let secret_errors = if cli.json {
+        output::print_secrets_ndjson(&secrets_result);
+        secrets_result.findings.len() as u32
+    } else {
+        output::print_secrets_human(&secrets_result)
+    };
+
     let results = vec![Some(result)];
     let (errors, warnings) = if cli.json {
         output::print_ndjson(&results)
@@ -223,16 +264,20 @@ fn run_cargo_check(target: &std::path::Path, cli: &Cli) -> Result<i32> {
         output::print_human(&results, cli.verbose)
     };
 
+    let total_errors = secret_errors + errors;
     if !cli.json {
-        output::print_summary_human(errors, warnings);
+        output::print_summary_human(total_errors, warnings);
     }
 
-    if errors > 0 { Ok(1) } else { Ok(0) }
+    if total_errors > 0 { Ok(1) } else { Ok(0) }
 }
 
-fn run_python_checks(target: &std::path::Path, cli: &Cli) -> Result<i32> {
+fn run_python_checks(target: &std::path::Path, cli: &Cli, git: &git::GitContext) -> Result<i32> {
     use std::process::Command;
     use std::time::Instant;
+
+    let secrets_root = git.worktree_root.clone();
+    let secrets_handle = std::thread::spawn(move || secrets::scan(&secrets_root, None));
 
     let mut results = vec![];
 
@@ -266,17 +311,31 @@ fn run_python_checks(target: &std::path::Path, cli: &Cli) -> Result<i32> {
         }));
     }
 
+    let secrets_result = secrets_handle.join().unwrap_or_else(|_| secrets::ScanResult {
+        findings: vec![],
+        files_scanned: 0,
+        elapsed: Duration::ZERO,
+    });
+
+    let secret_errors = if cli.json {
+        output::print_secrets_ndjson(&secrets_result);
+        secrets_result.findings.len() as u32
+    } else {
+        output::print_secrets_human(&secrets_result)
+    };
+
     let (errors, warnings) = if cli.json {
         output::print_ndjson(&results)
     } else {
         output::print_human(&results, cli.verbose)
     };
 
+    let total_errors = secret_errors + errors;
     if !cli.json {
-        output::print_summary_human(errors, warnings);
+        output::print_summary_human(total_errors, warnings);
     }
 
-    if errors > 0 { Ok(1) } else { Ok(0) }
+    if total_errors > 0 { Ok(1) } else { Ok(0) }
 }
 
 fn which(name: &str) -> Result<PathBuf> {

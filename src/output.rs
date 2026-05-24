@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::runner::CheckResult;
+use crate::secrets::ScanResult as SecretScanResult;
 
 #[derive(Serialize)]
 pub struct NdjsonDiagnostic<'a> {
@@ -140,6 +141,44 @@ pub fn print_summary_ndjson(errors: u32, warnings: u32, exit_code: i32) {
         "warnings": warnings,
     });
     println!("{}", summary);
+}
+
+pub fn print_secrets_human(result: &SecretScanResult) -> u32 {
+    let n = result.findings.len() as u32;
+    let check = if n > 0 { "✗" } else { "✓" };
+    let elapsed = format!("{:.2}s", result.elapsed.as_secs_f64());
+    let summary = if n == 0 {
+        format!("  clean  ({} files)", result.files_scanned)
+    } else {
+        format!("  {} finding{}", n, if n == 1 { "" } else { "s" })
+    };
+    eprintln!("  {}  {:<12}  {:<16}{:>6}{}", check, "secrets", "pattern scan", elapsed, summary);
+    for f in &result.findings {
+        eprintln!("    {}:{}  {}", f.file.display(), f.line, f.kind);
+    }
+    n
+}
+
+pub fn print_secrets_ndjson(result: &SecretScanResult) {
+    let start = json!({"type": "start", "tool": "secrets"});
+    println!("{}", start);
+    for f in &result.findings {
+        let line = json!({
+            "type": "secret_finding",
+            "file": f.file.display().to_string(),
+            "line": f.line,
+            "kind": f.kind,
+        });
+        println!("{}", line);
+    }
+    let result_line = json!({
+        "type": "result",
+        "tool": "secrets",
+        "findings": result.findings.len(),
+        "files_scanned": result.files_scanned,
+        "elapsed_ms": result.elapsed.as_millis(),
+    });
+    println!("{}", result_line);
 }
 
 fn count_diagnostics(result: &CheckResult) -> (u32, u32) {
